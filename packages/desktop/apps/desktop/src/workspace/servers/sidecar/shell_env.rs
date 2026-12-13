@@ -256,8 +256,10 @@ fn probe_shell(shell: &str, mode: &str) -> Probe {
     for key in APPIMAGE_ENV {
         cmd.env_remove(key);
     }
+    // Nushell has no bare `env` command; `^` forces the external `env` binary.
+    let script = if is_nushell(shell) { "^env -0" } else { "env -0" };
     let mut child = match cmd
-        .args([mode, "-c", "env -0"])
+        .args([mode, "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -309,21 +311,29 @@ fn probe_shell(shell: &str, mode: &str) -> Probe {
 }
 
 /// `loadShellEnv` (`packages/desktop/src/main/service/shell-env.ts:99-129`): tries `-il` first,
-/// returns `None` on timeout without falling back, falls back to `-l` on non-zero/error.
+/// returns `None` on timeout without falling back, falls back to `-l` on non-zero/error. Nushell
+/// is probed like other shells, with a nushell-compatible command (`opencode#70716`).
 #[cfg(unix)]
 fn load_unix_shell_env() -> Option<BTreeMap<String, String>> {
     let env_shell = std::env::var_os("SHELL").and_then(|s| s.into_string().ok());
     let login = super::process::login_shell();
     let shell = resolve_user_shell(env_shell.as_deref(), login.as_deref());
-    if is_nushell(&shell) {
-        return None;
-    }
     match probe_shell(&shell, "-il") {
         Probe::Loaded(env) => Some(env),
-        Probe::Timeout => None,
+        Probe::Timeout => {
+            eprintln!("opencode-rune: login shell environment probe timed out for {shell}");
+            None
+        }
         Probe::Unavailable => match probe_shell(&shell, "-l") {
             Probe::Loaded(env) => Some(env),
-            Probe::Timeout | Probe::Unavailable => None,
+            Probe::Timeout => {
+                eprintln!("opencode-rune: login shell environment probe timed out for {shell}");
+                None
+            }
+            Probe::Unavailable => {
+                eprintln!("opencode-rune: login shell environment probe failed for {shell}");
+                None
+            }
         },
     }
 }
