@@ -504,7 +504,8 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       const messages = background?.messages ?? context.messages
-      const split = splitConversation(messages, keep)
+      // A background summary covers all of its messages and uses no boundary, so it skips sizing one.
+      const split = splitConversation(messages, keep, background ? 0 : conversationTokens(context, messages))
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
@@ -1071,14 +1072,14 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Sess
  * The newest messages within `keep` tokens, from `keepID` on, are kept verbatim beside the summary.
  * Undefined when there is nothing to compact.
  */
-const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: number) => {
+const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: number, measured: number) => {
   const entries = messages.flatMap((message) => {
     const text = SessionRecentText.messageToText(message)
     return text ? [{ message, text }] : []
   })
   if (entries.length === 0) return undefined
 
-  const first = entries[recentStart(entries, keep, previousCompaction(messages))]
+  const first = entries[recentStart(entries, keep, previousCompaction(messages), measured)]
   return {
     keepID: first?.message.id,
   }
@@ -1095,15 +1096,23 @@ const recentStart = (
   entries: ReadonlyArray<{ readonly message: SessionMessage.Info; readonly text: string }>,
   keep: number,
   previous: SessionMessage.CompactionCompleted | undefined,
+  measured: number,
 ) => {
   // The tail is sent as text and each message carries its own tool calls and results, so it can start at any
   // message. One token more per message covers the separator between them and rounding, so the joined text stays
   // within `keep`. A newest message larger than `keep` on its own is summarized with the rest.
-  const start = oldestToDrop(entries, (entry) => Token.estimate(entry.text) + 1, keep)
-  if (start > 0) return start
+  const sizes = entries.map((entry) => Token.estimate(entry.text) + 1)
+  // The text clips tool outputs and leaves out reasoning and attachment contents, so it can be far smaller than the
+  // conversation the provider counted. `keep` is a share of that conversation, so the sizes grow by the same factor.
+  // Otherwise a long conversation whose text happens to fit would look small and be cut to its latest exchange.
+  const scale = Math.max(1, measured / sizes.reduce((sum, size) => sum + size, 0))
+  const start = oldestToDrop(sizes, (size) => Math.ceil(size * scale), keep)
+  const latestUser = entries.findLastIndex((entry) => entry.message.type === "user")
+  // A scaled size is a guess, so it never drops the latest exchange. Unscaled, a newest message larger than `keep`
+  // is still summarized with the rest.
+  if (start > 0) return scale > 1 && latestUser > 0 ? Math.min(start, latestUser) : start
 
   // Everything fits. Keep only the latest exchange rather than duplicating the whole conversation beside the summary.
-  const latestUser = entries.findLastIndex((entry) => entry.message.type === "user")
   if (latestUser > 0) return latestUser
 
   // One exchange, nothing older. Summarize it all and keep nothing, unless a previous summary already
@@ -1186,6 +1195,20 @@ export const recentUserMessages = (
 }
 
 const total = (estimate: Estimate) => estimate.measured + estimate.estimated
+
+/**
+ * The tokens the provider counted for `messages` alone, without the system prompt, tools and a previous summary, or 0
+ * when no response of this provider has measured the prompt yet.
+ */
+const conversationTokens = (context: SessionContext.Loaded, messages: ReadonlyArray<SessionMessage.Info>) => {
+  const size = estimatePrompt({ ...context, messages })
+  if (size.measured === 0) return 0
+  const previous = previousCompaction(messages)
+  const fixed =
+    estimateRequest({ system: transcript(context, []).system, tools: context.tools.definitions, messages: [] }) +
+    (previous ? Token.estimate(previous.summary) + Token.estimate(SessionRecentText.kept(previous)) : 0)
+  return Math.max(0, total(size) - fixed)
+}
 
 export const estimateContext = (context: SessionContext.Loaded) => total(estimatePrompt(context))
 
