@@ -251,7 +251,7 @@ const fakeDaemonLayer = AppNodeBuilder.build(nodes, [
           }),
         ),
       ),
-      deps: [Bus.node, Global.node],
+      deps: [Bus.node, Global.node, SessionStore.node],
     }),
   ),
 ])
