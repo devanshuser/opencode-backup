@@ -3043,6 +3043,7 @@ export type ConfigEntry =
             models?: {
               [x: string]: {
                 modelID?: string
+                base?: string
                 type?: ModelType
                 family?: string
                 name?: string
