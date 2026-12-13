@@ -21651,6 +21651,9 @@
               "project_overlay": {
                 "type": "boolean"
               },
+              "api_key_format": {
+                "type": "boolean"
+              },
               "opencode_api": {
                 "type": "boolean"
               },
@@ -25274,6 +25277,19 @@
           },
           "form": {
             "$ref": "#/components/schemas/Form.Fields"
+          },
+          "validation": {
+            "type": "object",
+            "properties": {
+              "prefixes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": ["prefixes"],
+            "additionalProperties": false
           }
         },
         "required": ["type"],

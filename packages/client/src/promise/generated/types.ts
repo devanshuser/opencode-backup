@@ -3112,6 +3112,7 @@ export type ConfigEntry =
           machines?: boolean
           home_memory?: boolean
           project_overlay?: boolean
+          api_key_format?: boolean
           opencode_api?: boolean
           compaction_jobs?: boolean
           session_tools?: boolean
@@ -3339,7 +3340,12 @@ export type FormDetail = {
 
 export type IntegrationOAuthMethod = { id: IntegrationMethodID; type: "oauth"; label: string; form?: FormFields }
 
-export type IntegrationKeyMethod = { type: "key"; label?: string; form?: FormFields }
+export type IntegrationKeyMethod = {
+  type: "key"
+  label?: string
+  form?: FormFields
+  validation?: { prefixes: Array<string> }
+}
 
 export type IntegrationExternalMethod = { id: IntegrationMethodID; type: "external"; label: string; form?: FormFields }
 
