@@ -45,6 +45,7 @@ import { Locale } from "../../util/locale"
 import { FilePath } from "../../ui/file-path"
 import {
   canonicalToolName,
+  defaultToolExpansion,
   executeCalls,
   executeCallSummary,
   finiteNumber,
@@ -288,10 +289,10 @@ export function Session(props: {
   const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
   const groupExploration = createMemo(() => config.session?.grouping !== "none")
   const verbosity = createMemo(() => config.session?.verbosity ?? defaultVerbosity)
-  // High opens exploration and instruction summaries by default; everything else starts collapsed.
   const groupExpanded = (groupID: string, kind: GroupKind) =>
     sessionTabs.groupExpanded(sessionID, groupID) ??
-    (verbosity() === "high" && (kind === "exploration" || kind === "instructions"))
+    ((config.session?.tool_expansion === "always" && (kind === "activity" || kind === "exploration")) ||
+      (verbosity() === "high" && (kind === "exploration" || kind === "instructions")))
   const groupedKind = (kind: GroupKind) =>
     kind === "reasoning" ? thinkingMode() === "hide" : kind === "exploration" ? groupExploration() : true
 
@@ -2610,6 +2611,7 @@ function ShellMessage(props: { message: Extract<SessionMessageInfo, { type: "she
 
   return (
     <ShellDisplay
+      expansionKey={JSON.stringify(["shell-message", props.message.id])}
       shellID={props.message.shellID}
       command={props.message.command}
       status={props.message.status === "running" ? "running" : "completed"}
@@ -2845,6 +2847,7 @@ function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
 // Pending messages moved to individual tool pending functions
 
 function ToolPart(props: { part: SessionMessageAssistantTool; messageID: string; images?: boolean }) {
+  const ctx = use()
   const display = createMemo(() => toolDisplay(props.part.name))
 
   const toolprops = {
@@ -2919,6 +2922,9 @@ function ToolPart(props: { part: SessionMessageAssistantTool; messageID: string;
   )
   return [
     content,
+    <Show when={ctx.config.session?.tool_expansion === "always" && display() !== "generic" && display() !== "shell"}>
+      <ToolDetails {...toolprops} />
+    </Show>,
     <Show when={props.images !== false}>
       <ToolImages tools={[{ messageID: props.messageID, part: props.part }]} />
     </Show>,
@@ -3016,12 +3022,82 @@ type ToolProps = {
   output?: string
   part: SessionMessageAssistantTool
 }
+
+// The default follows config until a user explicitly toggles this row. Store only overrides,
+// outside the windowed transcript, just like group disclosure.
+function useToolExpansion(key: () => string) {
+  const ctx = use()
+  const tabs = useSessionTabs()
+  const expanded = () =>
+    defaultToolExpansion(tabs.toolExpanded(ctx.sessionID, key()), ctx.config.session?.tool_expansion)
+  const toggle = () => tabs.setToolExpanded(ctx.sessionID, key(), !expanded())
+  return [expanded, toggle] as const
+}
+
+function toolDetailsKey(part: SessionMessageAssistantTool) {
+  return JSON.stringify(["tool", part.id])
+}
+
+// Keep specialized actions (diffs, permissions, subagent links and the execute dialog).
+// Their normal renderer stays in place; only the opt-in raw details get a disclosure.
+function ToolDetails(props: ToolProps) {
+  const theme = useTheme()
+  const renderer = useRenderer()
+  const [expanded, toggle] = useToolExpansion(() => toolDetailsKey(props.part))
+  const input = createMemo(() => Object.entries(props.input))
+  const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
+  const hasOutput = createMemo(
+    () => output().length > 0 || (props.part.state.status === "completed" && props.output !== undefined),
+  )
+  const error = createMemo(() => (props.part.state.status === "error" ? stripAnsi(props.part.state.error.message) : ""))
+  return (
+    <Show when={input().length > 0 || hasOutput() || error()}>
+      <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
+        <box
+          onMouseUp={() => {
+            if (!renderer.getSelection()?.getSelectedText()) toggle()
+          }}
+        >
+          <text fg={theme.text.muted}>{expanded() ? "− Details" : "+ Details"}</text>
+        </box>
+        <Show when={expanded()}>
+          <For each={input()}>
+            {([key, value]) => (
+              <text wrapMode="word" fg={theme.text.base}>
+                {key}: {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
+              </text>
+            )}
+          </For>
+          <Show when={hasOutput()}>
+            <text wrapMode="word" fg={theme.text.base}>
+              output: {output() || "(empty output)"}
+            </text>
+          </Show>
+          <Show when={error()}>
+            <text wrapMode="word" fg={theme.text.feedback.error.base}>
+              error: {error()}
+            </text>
+          </Show>
+        </Show>
+      </box>
+    </Show>
+  )
+}
+
 function GenericTool(props: ToolProps) {
   const theme = useTheme()
+  const ctx = use()
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => Object.entries(props.input))
-  const [expanded, setExpanded] = createSignal(false)
-  const expandable = createMemo(() => input().length > 0 || output().length > 0)
+  const [expanded, toggle] = useToolExpansion(() => toolDetailsKey(props.part))
+  const always = () => ctx.config.session?.tool_expansion === "always"
+  const hasOutput = createMemo(() =>
+    output().length > 0 || (always() && props.part.state.status === "completed" && props.output !== undefined),
+  )
+  const error = createMemo(() =>
+    always() && props.part.state.status === "error" ? stripAnsi(props.part.state.error.message) : "",
+  )
+  const expandable = createMemo(() => input().length > 0 || hasOutput() || Boolean(error()))
   const loading = createMemo(() => props.part.state.status === "streaming" || props.part.state.status === "running")
 
   return (
@@ -3032,7 +3108,9 @@ function GenericTool(props: ToolProps) {
         pending={props.tool}
         spinner={loading()}
         part={props.part}
-        onClick={expandable() ? () => setExpanded((value) => !value) : undefined}
+        onClick={expandable() ? toggle : undefined}
+        onErrorClick={always() ? toggle : undefined}
+        detailsExpanded={always() ? false : undefined}
       >
         {genericToolSummary(props.tool, props.input)}
       </InlineTool>
@@ -3050,7 +3128,7 @@ function GenericTool(props: ToolProps) {
               </box>
             )}
           </For>
-          <Show when={output()}>
+          <Show when={hasOutput() ? output() || "(empty output)" : undefined}>
             {(value) => (
               <box flexDirection="row">
                 <text flexShrink={0} fg={theme.text.muted}>
@@ -3061,6 +3139,11 @@ function GenericTool(props: ToolProps) {
                 </text>
               </box>
             )}
+          </Show>
+          <Show when={error()}>
+            <text wrapMode="word" fg={theme.text.feedback.error.base}>
+              error: {error()}
+            </text>
           </Show>
         </box>
       </Show>
@@ -3097,6 +3180,7 @@ function InlineTool(props: {
   part: SessionMessageAssistantTool
   onClick?: () => void
   onErrorClick?: () => void
+  detailsExpanded?: boolean
 }) {
   const theme = useTheme()
   const renderer = useRenderer()
@@ -3134,7 +3218,7 @@ function InlineTool(props: {
       failed={failed()}
       denied={Boolean(denied())}
       error={error()}
-      errorExpanded={errorExpanded()}
+      errorExpanded={props.detailsExpanded ?? errorExpanded()}
       complete={props.complete}
       pending={props.pending}
       spinner={props.spinner}
@@ -3270,7 +3354,9 @@ function Shell(props: ToolProps) {
   const stopped = createMemo(() => stoppedShell(props.part, props.metadata))
   return (
     <ShellDisplay
+      expansionKey={toolDetailsKey(props.part)}
       part={props.part}
+      input={props.input}
       shellID={stringValue(props.metadata.shellID)}
       command={stringValue(props.input.command)}
       workdir={stringValue(props.input.workdir)}
@@ -3293,7 +3379,9 @@ function stoppedShell(part: SessionMessageAssistantTool, metadata: Record<string
 }
 
 function ShellDisplay(props: {
+  expansionKey: string
   part?: SessionMessageAssistantTool
+  input?: Record<string, unknown>
   shellID?: string
   command?: string
   workdir?: string
@@ -3307,6 +3395,7 @@ function ShellDisplay(props: {
   const client = useClient()
   const data = useData()
   const pathFormatter = usePathFormatter()
+  const renderer = useRenderer()
   // A Session can move while its shell is still running in the original Location.
   const location = data.shell.get(props.shellID ?? "")?.location ?? data.session.get(ctx.sessionID)?.location
   const permission = useToolPermission(() => props.part)
@@ -3317,15 +3406,26 @@ function ShellDisplay(props: {
   })
   const isRunning = createMemo(() => props.status === "running" || backgroundRunning())
   const workdir = createMemo(() => pathFormatter.format(props.workdir))
-  const [expanded, setExpanded] = createSignal(false)
+  const [expanded, toggle] = useToolExpansion(() => props.expansionKey)
+  const always = () => ctx.config.session?.tool_expansion === "always"
+  const args = createMemo(() =>
+    always()
+      ? Object.entries(props.input ?? {}).filter(([key]) => key !== "command" && key !== "workdir")
+      : [],
+  )
   const [backgroundOutput, setBackgroundOutput] = createSignal("")
   const [outputTruncated, setOutputTruncated] = createSignal(false)
   let loading = false
   let drainRequested = false
   let cursor = 0
   let wasRunning = false
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+    drainRequested = false
+  })
   const loadBackgroundOutput = async (drain = false) => {
-    if (props.status === "completed" && props.output !== undefined) return
+    if (disposed || (props.status === "completed" && props.output !== undefined)) return
     const id = props.shellID
     if (!id) return
     if (loading) {
@@ -3342,7 +3442,7 @@ function ShellDisplay(props: {
           location: location ? { directory: location.directory } : undefined,
         })
         .catch(() => undefined)
-      if (!response) break
+      if (disposed || !response) break
       if (response.data.output)
         setBackgroundOutput((output) => {
           const next = stripAnsi(output + response.data.output)
@@ -3367,16 +3467,19 @@ function ShellDisplay(props: {
   }
   createEffect(() => {
     const running = backgroundRunning()
+    const open = expanded()
     if (!running) {
-      if (wasRunning) void loadBackgroundOutput(true)
+      // History may mount after the background shell has already finished. An
+      // initially open row must drain it even without a prior running transition.
+      if (wasRunning || open) void loadBackgroundOutput(true)
       wasRunning = false
       return
     }
     wasRunning = true
-    if (props.background && !expanded()) return
+    if (props.background && !open) return
     void loadBackgroundOutput()
-    const interval = setInterval(() => void loadBackgroundOutput(), 1_000)
-    onCleanup(() => clearInterval(interval))
+    const interval = renderer.clock.setInterval(() => void loadBackgroundOutput(), 1_000)
+    onCleanup(() => renderer.clock.clearInterval(interval))
   })
   const output = createMemo(() => {
     if (props.status === "streaming") return ""
@@ -3394,13 +3497,16 @@ function ShellDisplay(props: {
   const input = createMemo(() => (props.command ? `${isRunning() ? "" : "$ "}${prefix()}${props.command}` : ""))
   const collapsed = createMemo(() => collapseShellOutput(input(), output(), maxLines, maxChars()))
   const limitedInput = createMemo(() => (expanded() ? input() : collapsed().input))
-  const limitedOutput = createMemo(() => (expanded() ? output() : collapsed().output))
-  const expandable = createMemo(() => Boolean(props.shellID) || collapsed().overflow)
-  const toggle = () => {
-    const next = !expanded()
-    setExpanded(next)
-    if (next) void loadBackgroundOutput(!backgroundRunning())
-  }
+  const hasOutput = createMemo(
+    () => output().length > 0 || (props.status === "completed" && props.output !== undefined),
+  )
+  const limitedOutput = createMemo(() => {
+    if (!expanded()) return always() ? "" : collapsed().output
+    return output() || (always() && hasOutput() ? "(empty output)" : "")
+  })
+  const expandable = createMemo(
+    () => Boolean(props.shellID) || collapsed().overflow || args().length > 0 || (always() && hasOutput()),
+  )
 
   return (
     <BlockTool part={props.part} error={props.error} onClick={expandable() ? toggle : undefined}>
@@ -3439,6 +3545,15 @@ function ShellDisplay(props: {
                 {limitedInput()}
               </text>
             </box>
+          </Show>
+          <Show when={expanded()}>
+            <For each={args()}>
+              {([key, value]) => (
+                <text wrapMode="word" fg={theme.text.muted}>
+                  {key}: {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
+                </text>
+              )}
+            </For>
           </Show>
           <Show when={limitedOutput()}>
             <text fg={theme.text.muted}>{limitedOutput()}</text>
@@ -3636,13 +3751,18 @@ export function subagentModelLabel(
 
 export { executeCallSummary }
 
-function ExecuteCallView(props: { call: Accessor<ExecuteCall> }) {
+function ExecuteCallView(props: { call: Accessor<ExecuteCall>; expansionKey: string }) {
   const theme = useTheme()
   const renderer = useRenderer()
-  const [expanded, setExpanded] = createSignal(false)
+  const [expanded, toggle] = useToolExpansion(() => props.expansionKey)
   const [hover, setHover] = createSignal(false)
   const input = createMemo(() => Object.entries(props.call().input ?? {}))
-  const expandable = createMemo(() => input().length > 0)
+  const output = createMemo(() => {
+    const call = props.call()
+    const text = call.output === undefined ? undefined : stripAnsi(call.output)
+    return call.outputTruncated ? `${text ?? ""}${text ? "\n" : ""}[output omitted or truncated]` : text
+  })
+  const expandable = createMemo(() => input().length > 0 || output() !== undefined)
   const expandedColor = createMemo(() => theme.decrease(theme.text.muted))
   const color = createMemo(() => {
     if (props.call().status === "error") return theme.text.feedback.error.base
@@ -3657,7 +3777,7 @@ function ExecuteCallView(props: { call: Accessor<ExecuteCall> }) {
       onMouseOut={() => setHover(false)}
       onMouseUp={() => {
         if (!expandable() || renderer.getSelection()?.getSelectedText()) return
-        setExpanded((value) => !value)
+        toggle()
       }}
     >
       <box flexDirection="row">
@@ -3682,6 +3802,15 @@ function ExecuteCallView(props: { call: Accessor<ExecuteCall> }) {
               </box>
             )}
           </For>
+          <Show when={output() !== undefined}>
+            <text
+              wrapMode="word"
+              fg={props.call().status === "error" ? theme.text.feedback.error.base : theme.text.base}
+            >
+              {props.call().status === "error" ? "error: " : "output: "}
+              {output() || "(empty output)"}
+            </text>
+          </Show>
         </box>
       </Show>
     </box>
@@ -3700,7 +3829,7 @@ function Execute(props: ToolProps) {
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const hasRuntimeError = createMemo(() => props.metadata.error === true || props.part.state.status === "error")
   const outputPreview = createMemo(() => collapseToolOutput(output(), 4, 4 * Math.max(20, ctx.width - 6)).output)
-  const showOutput = createMemo(() => output() && hasRuntimeError())
+  const showOutput = createMemo(() => ctx.config.session?.tool_expansion !== "always" && output() && hasRuntimeError())
   const openDetails = () => {
     // The dialog outlives this row, whose props go stale when a resync drops the message.
     const part = props.part
@@ -3721,7 +3850,11 @@ function Execute(props: ToolProps) {
       >
         execute
       </InlineTool>
-      <Index each={calls()}>{(call) => <ExecuteCallView call={call} />}</Index>
+      <Index each={calls()}>
+        {(call, index) => (
+          <ExecuteCallView call={call} expansionKey={JSON.stringify(["execute-child", props.part.id, index])} />
+        )}
+      </Index>
       <Show when={showOutput()}>
         <box paddingLeft={3}>
           <For each={outputPreview().split("\n")}>

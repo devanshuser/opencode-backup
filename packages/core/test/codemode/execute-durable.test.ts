@@ -47,6 +47,7 @@ const context = {
 type Runner = {
   readonly executeTool?: Parameters<typeof CodeModeTool.create>[0]["executeTool"]
   readonly durable?: CodeModeTool.Durable
+  readonly resultPreviews?: boolean
 }
 
 // A fresh inventory each time, so each execute tool runs its own runtime, as in a fresh process.
@@ -64,6 +65,7 @@ const executeTool = (
       runner.executeTool?.(name, _tool, input, call) ?? Effect.die("no tool runner"),
     permission: allowAll,
     durable: runner.durable,
+    resultPreviews: Effect.succeed(runner.resultPreviews ?? false),
     handoff,
   })
   const phases = durablePhases(created.execute)
@@ -509,26 +511,53 @@ describe("execute as a durable tool", () => {
       cancel: () => Effect.void,
     }
     const result = await run(
-      executeTool(tool, { durable }).created.execute({ code: "return await tools.edit({ value: 1 })" }, context),
+      executeTool(tool, { durable, resultPreviews: true }).created.execute(
+        { code: "return await tools.edit({ value: 1 })" },
+        context,
+      ),
       store,
     )
     expect(result.metadata.files).toEqual([
       { file: "a.txt", status: "modified", additions: 1, deletions: 0, patch: "+a" },
     ])
+    expect(result.metadata.toolCalls).toMatchObject([{ status: "completed", output: "Edited" }])
+    expect(result.output.toolCalls[0]).not.toHaveProperty("output")
   })
 
-  test("a call's row keeps its metadata for the app, without the diffs the execute call lists", async () => {
+  test.each([true, false])("a call's row keeps app metadata with result previews enabled: %s", async (enabled) => {
     const store = CodeModeSnapshots.memory()
     const artifact = { id: "art_a", title: "Report" }
     const { created } = executeTool(registration("publish", unreached), {
+      resultPreviews: enabled,
       executeTool: () =>
         Effect.succeed({ output: "Published", metadata: { artifact, files: [{ file: "a.txt", status: "added" }] } }),
     })
     const result = await run(created.execute({ code: "return await tools.publish({ value: 1 })" }, context), store)
     expect(result.metadata.toolCalls).toMatchObject([{ status: "completed", metadata: { artifact } }])
+    if (enabled) expect(result.metadata.toolCalls[0]?.output).toBe("Published")
+    if (!enabled) expect(result.metadata.toolCalls[0]).not.toHaveProperty("output")
     expect(result.metadata.toolCalls[0]?.metadata).not.toHaveProperty("files")
-    // The model reads the output's rows, which leave the metadata out.
+    // The model reads the output's rows, which leave display-only data out.
     expect(result.output.toolCalls[0]).not.toHaveProperty("metadata")
+    expect(result.output.toolCalls[0]).not.toHaveProperty("output")
+    expect(result.output.toolCalls[0]).not.toHaveProperty("outputTruncated")
+  })
+
+  test("a truncated child preview leaves the script's result and model-facing rows unchanged", async () => {
+    const store = CodeModeSnapshots.memory()
+    const { created } = executeTool(registration("echo", unreached), {
+      resultPreviews: true,
+      executeTool: () => Effect.succeed({ output: "x".repeat(20_000) }),
+    })
+    const result = await run(
+      created.execute({ code: "return (await tools.echo({ value: 1 })).length" }, context),
+      store,
+    )
+    expect(result.metadata.toolCalls).toMatchObject([
+      { status: "completed", output: "x".repeat(16_000), outputTruncated: true },
+    ])
+    expect(result.output.output).toBe("20000")
+    expect(result.output.toolCalls).toEqual([{ tool: "echo", status: "completed", input: { value: 1 } }])
   })
 
   test("a script that ends before its wait, or doesn't compile, still settles on wait", async () => {
