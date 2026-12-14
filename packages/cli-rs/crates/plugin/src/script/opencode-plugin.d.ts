@@ -1496,6 +1496,7 @@ declare module "opencode:plugin" {
       rich_media?: boolean
       mcp_apps?: boolean
       sidebar_multi_select?: boolean
+      side_threads?: boolean
       env_secrets?: boolean
       video_generate?: boolean | {
         model?: ConfigModelShort | {
@@ -5395,6 +5396,22 @@ declare module "opencode:plugin" {
           after?: number
           follow?: boolean
         }) => Promise<void>
+        side: {
+          create: (input: {
+            sessionID: string
+            question: string
+          }) => Promise<SessionInfo>
+          list: (input: {
+            sessionID: string
+          }) => Promise<SessionInfo[]>
+          metadata: (input: {
+            sessionID: string
+          }) => Promise<{
+            mainSessionID: SessionID
+            agent?: AgentID | null
+            model?: ModelRef | null
+          } | null>
+        }
         skill: (input: {
           sessionID: string
           id: SkillID
